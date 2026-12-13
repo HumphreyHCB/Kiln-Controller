@@ -28,6 +28,7 @@ REPO = "HumphreyHCB/Kiln-Controller"
 ISSUE = 1
 WINDOW = 20 * 60
 WINDOW_24_HOURS = 24 * 60 * 60
+MAX_HEATER_SAMPLE_GAP_SECONDS = 15
 ARM_FILE = Path("/run/kiln-controller-manual-arm")
 
 
@@ -90,6 +91,44 @@ def latest_csv():
 
 def display(value, unit="", precision=1):
     return f"{value:.{precision}f}{unit}" if value is not None else "Unavailable"
+
+
+def heater_on_seconds(rows, now):
+    """Estimate heater ON time from consecutive five-second CSV samples.
+
+    Gaps above 15 seconds are capped so a stale ON value is not carried across
+    a long logging outage. Only observed time within the rolling 24-hour window
+    is counted.
+    """
+    cutoff = now - dt.timedelta(seconds=WINDOW_24_HOURS)
+    samples = sorted(
+        ((stamp, row) for row in rows
+         if (stamp := timestamp(row.get("timestamp_utc"))) and stamp <= now),
+        key=lambda item: item[0],
+    )
+    if not samples:
+        return None
+
+    on_seconds = 0.0
+    for index, (stamp, row) in enumerate(samples):
+        if row.get("heater_on") != "1":
+            continue
+        next_stamp = (samples[index + 1][0] if index + 1 < len(samples)
+                      else min(now, stamp + dt.timedelta(
+                          seconds=MAX_HEATER_SAMPLE_GAP_SECONDS)))
+        start = max(stamp, cutoff)
+        end = min(next_stamp, now,
+                  stamp + dt.timedelta(seconds=MAX_HEATER_SAMPLE_GAP_SECONDS))
+        if end > start:
+            on_seconds += (end - start).total_seconds()
+    return on_seconds
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "Unavailable"
+    total_minutes = int((seconds + 30) // 60)
+    return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
 
 
 def switch(value, trustworthy):
@@ -281,6 +320,7 @@ def report(now=None):
 |---|---:|
 | Mean temperature | {display(average('temperature_c', recent_24h), ' °C', 2)} |
 | Mean humidity | {display(average('humidity_percent', recent_24h), '%', 2)} |
+| Heater ON time (HH:MM) | {format_duration(heater_on_seconds(rows, now))} |
 | Heater ON (% of samples) | {display(duty('heater_on', recent_24h), '%', 1)} |
 | Humidifier ON (% of samples) | {display(duty('humidifier_on', recent_24h), '%', 1)} |
 | Fan ON (% of samples) | {display(duty('fan_on', recent_24h), '%', 1)} |

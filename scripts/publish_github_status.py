@@ -8,9 +8,7 @@ Uses only Python's standard library.
 """
 import csv
 import datetime as dt
-import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +27,8 @@ TOKEN_FILE = Path.home() / ".config/kiln/github-token"
 REPO = "HumphreyHCB/Kiln-Controller"
 ISSUE = 1
 WINDOW = 20 * 60
+WINDOW_24_HOURS = 24 * 60 * 60
+MAX_HEATER_SAMPLE_GAP_SECONDS = 15
 ARM_FILE = Path("/run/kiln-controller-manual-arm")
 
 
@@ -77,20 +77,13 @@ def latest_csv():
         return None, []
     for path in candidates:
         try:
-            with path.open("rb") as stream:
-                header = stream.readline()
-                header_end = stream.tell()
-                end = stream.seek(0, os.SEEK_END)
-                start = max(header_end, end - 256 * 1024)
-                stream.seek(start)
-                if start > header_end:
-                    stream.readline()  # Skip partial row at start of tail
-                tail = stream.read()
-            text = (header + tail).decode("utf-8")
-            rows = list(csv.DictReader(io.StringIO(text)))
-            valid = [row for row in rows if timestamp(row.get("timestamp_utc"))]
-            if valid:
-                return path, valid
+            # Read the whole current run so the 24-hour report is not limited
+            # by an arbitrary tail size. Kiln logs are one run per CSV file.
+            with path.open("r", newline="", encoding="utf-8") as stream:
+                rows = [row for row in csv.DictReader(stream)
+                        if timestamp(row.get("timestamp_utc"))]
+            if rows:
+                return path, rows
         except (OSError, UnicodeError, csv.Error):
             pass
     return None, []
@@ -98,6 +91,44 @@ def latest_csv():
 
 def display(value, unit="", precision=1):
     return f"{value:.{precision}f}{unit}" if value is not None else "Unavailable"
+
+
+def heater_on_seconds(rows, now):
+    """Estimate heater ON time from consecutive five-second CSV samples.
+
+    Gaps above 15 seconds are capped so a stale ON value is not carried across
+    a long logging outage. Only observed time within the rolling 24-hour window
+    is counted.
+    """
+    cutoff = now - dt.timedelta(seconds=WINDOW_24_HOURS)
+    samples = sorted(
+        ((stamp, row) for row in rows
+         if (stamp := timestamp(row.get("timestamp_utc"))) and stamp <= now),
+        key=lambda item: item[0],
+    )
+    if not samples:
+        return None
+
+    on_seconds = 0.0
+    for index, (stamp, row) in enumerate(samples):
+        if row.get("heater_on") != "1":
+            continue
+        next_stamp = (samples[index + 1][0] if index + 1 < len(samples)
+                      else min(now, stamp + dt.timedelta(
+                          seconds=MAX_HEATER_SAMPLE_GAP_SECONDS)))
+        start = max(stamp, cutoff)
+        end = min(next_stamp, now,
+                  stamp + dt.timedelta(seconds=MAX_HEATER_SAMPLE_GAP_SECONDS))
+        if end > start:
+            on_seconds += (end - start).total_seconds()
+    return on_seconds
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "Unavailable"
+    total_minutes = int((seconds + 30) // 60)
+    return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
 
 
 def switch(value, trustworthy):
@@ -189,16 +220,19 @@ def report(now=None):
     if not fresh_row: problems.append("CSV measurement missing/stale")
     if not fresh_sensor: problems.append("Bluetooth measurement missing/stale/faulty")
 
-    recent = [r for r in rows
+    recent_24h = [r for r in rows
+                  if (stamp := timestamp(r.get("timestamp_utc")))
+                  and 0 <= (now - stamp).total_seconds() <= WINDOW_24_HOURS]
+    recent = [r for r in recent_24h
               if (stamp := timestamp(r.get("timestamp_utc")))
-              and 0 <= (now - stamp).total_seconds() <= WINDOW]
+              and (now - stamp).total_seconds() <= WINDOW]
 
-    def average(column):
-        values = [v for r in recent if (v := number(r.get(column))) is not None]
+    def average(column, samples=recent):
+        values = [v for r in samples if (v := number(r.get(column))) is not None]
         return sum(values) / len(values) if values else None
 
-    def duty(column):
-        values = [r[column] for r in recent if r.get(column) in ("0", "1")]
+    def duty(column, samples=recent):
+        values = [r[column] for r in samples if r.get(column) in ("0", "1")]
         return 100.0 * values.count("1") / len(values) if values else None
 
     published = now.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -279,6 +313,18 @@ def report(now=None):
 | Humidifier ON (% of samples) | {display(duty('humidifier_on'), '%', 1)} |
 | Fan ON (% of samples) | {display(duty('fan_on'), '%', 1)} |
 | Sensor-fault samples | {sum(r.get('sensor_fault') == '1' for r in recent)} |
+
+### Previous 24 hours ({len(recent_24h)} readings)
+
+| Measurement | Value |
+|---|---:|
+| Mean temperature | {display(average('temperature_c', recent_24h), ' °C', 2)} |
+| Mean humidity | {display(average('humidity_percent', recent_24h), '%', 2)} |
+| Heater ON time (HH:MM) | {format_duration(heater_on_seconds(rows, now))} |
+| Heater ON (% of samples) | {display(duty('heater_on', recent_24h), '%', 1)} |
+| Humidifier ON (% of samples) | {display(duty('humidifier_on', recent_24h), '%', 1)} |
+| Fan ON (% of samples) | {display(duty('fan_on', recent_24h), '%', 1)} |
+| Sensor-fault samples | {sum(r.get('sensor_fault') == '1' for r in recent_24h)} |
 
 ### Recent controller safety events
 

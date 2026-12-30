@@ -7,8 +7,8 @@
     "maxConsecutiveHeaterTimeouts": 3
   },
   "humidity": {
-    "min": 70,
-    "max": 80,
+    "min": 74,
+    "max": 84,
     "stopBeforeMax": 3,
     "noIncreaseTimeoutMinutes": 10,
     "minimumRisePercentagePoints": 2.5,

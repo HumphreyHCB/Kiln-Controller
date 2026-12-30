@@ -120,5 +120,63 @@ class MonitorTests(unittest.TestCase):
             self.assertNotIn("UNEXPECTED REBOOT", title)
 
 
+class StatusSummaryTests(unittest.TestCase):
+    now = dt.datetime(2026, 12, 30, 12, tzinfo=dt.timezone.utc)
+
+    def row(self, seconds_ago, state):
+        return {
+            "timestamp_utc": (self.now - dt.timedelta(seconds=seconds_ago)).isoformat(),
+            "heater_on": state,
+        }
+
+    def test_complete_cycles(self):
+        rows = [self.row(100, "0"), self.row(95, "1"),
+                self.row(90, "1"), self.row(85, "0"),
+                self.row(80, "1"), self.row(75, "1"),
+                self.row(70, "1"), self.row(65, "0"),
+                self.row(60, "1")]
+        self.assertAlmostEqual(monitor.mean_heating_cycle_minutes(rows, self.now, 120),
+                               12.5 / 60)
+
+    def test_partial_and_missing_cycles(self):
+        rows = [self.row(45, "0"), self.row(40, "1"),
+                self.row(30, "0"), self.row(25, "1"),
+                self.row(5, "0"), self.row(0, "1")]
+        # The first cycle starts before the window, the second crosses a gap,
+        # and the last is still running.
+        self.assertIsNone(monitor.mean_heating_cycle_minutes(rows, self.now, 35))
+
+    def test_unknown_state_invalidates_cycle(self):
+        rows = [self.row(20, "0"), self.row(15, "1"),
+                self.row(10, ""), self.row(5, "1"), self.row(0, "0")]
+        self.assertIsNone(monitor.mean_heating_cycle_minutes(rows, self.now, 60))
+
+    def test_rolling_windows(self):
+        rows = []
+        for offset, duration in [(18 * 3600, 60), (6 * 3600, 120), (600, 180)]:
+            rows.append(self.row(offset + 5, "0"))
+            for elapsed in range(0, duration, 5):
+                rows.append(self.row(offset - elapsed, "1"))
+            rows.append(self.row(offset - duration, "0"))
+        self.assertEqual(monitor.mean_heating_cycle_minutes(rows, self.now, monitor.WINDOW), 3)
+        self.assertEqual(monitor.mean_heating_cycle_minutes(rows, self.now, monitor.WINDOW_12_HOURS), 2.5)
+        self.assertEqual(monitor.mean_heating_cycle_minutes(rows, self.now, monitor.WINDOW_24_HOURS), 2)
+        self.assertEqual(monitor.heater_on_seconds(rows, self.now, monitor.WINDOW_12_HOURS), 300)
+        self.assertEqual(monitor.heater_on_seconds(rows, self.now), 360)
+
+    def test_report_order_and_cycle_values(self):
+        rows = [self.row(20, "0"), self.row(15, "1"), self.row(10, "1"), self.row(5, "0")]
+        with patch.multiple(monitor, latest_csv=lambda: (None, rows),
+                            active_service=lambda name: True, kiln_alive=lambda: True,
+                            read_state=lambda: {}, boot_id=lambda: "test",
+                            issue_history=lambda: "", lifecycle_section=lambda: ""):
+            _, body = monitor.report(self.now)
+        headings = ["Previous 20 minutes", "Previous 12 hours", "Previous 24 hours"]
+        self.assertEqual(sorted(headings, key=body.index), headings)
+        self.assertEqual(body.count("| Mean heater ON per heat-up cycle | 0.2 min |"), 3)
+        self.assertIn("Previous 12 hours (4 readings)", body)
+
+
+
 if __name__ == "__main__":
     unittest.main()

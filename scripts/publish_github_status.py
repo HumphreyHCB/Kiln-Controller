@@ -27,6 +27,7 @@ TOKEN_FILE = Path.home() / ".config/kiln/github-token"
 REPO = "HumphreyHCB/Kiln-Controller"
 ISSUE = 1
 WINDOW = 20 * 60
+WINDOW_12_HOURS = 12 * 60 * 60
 WINDOW_24_HOURS = 24 * 60 * 60
 MAX_HEATER_SAMPLE_GAP_SECONDS = 15
 ARM_FILE = Path("/run/kiln-controller-manual-arm")
@@ -93,14 +94,14 @@ def display(value, unit="", precision=1):
     return f"{value:.{precision}f}{unit}" if value is not None else "Unavailable"
 
 
-def heater_on_seconds(rows, now):
+def heater_on_seconds(rows, now, window=WINDOW_24_HOURS):
     """Estimate heater ON time from consecutive five-second CSV samples.
 
     Gaps above 15 seconds are capped so a stale ON value is not carried across
-    a long logging outage. Only observed time within the rolling 24-hour window
+    a long logging outage. Only observed time within the requested rolling window
     is counted.
     """
-    cutoff = now - dt.timedelta(seconds=WINDOW_24_HOURS)
+    cutoff = now - dt.timedelta(seconds=window)
     samples = sorted(
         ((stamp, row) for row in rows
          if (stamp := timestamp(row.get("timestamp_utc"))) and stamp <= now),
@@ -122,6 +123,41 @@ def heater_on_seconds(rows, now):
         if end > start:
             on_seconds += (end - start).total_seconds()
     return on_seconds
+
+
+def mean_heating_cycle_minutes(rows, now, window):
+    """Mean duration of complete, observed OFF -> ON -> OFF cycles.
+
+    Both transitions must fall inside the window, and missing/invalid samples
+    or logging gaps over the maximum sample gap invalidate an in-flight cycle.
+    A cycle already ON at the start or still ON at the end is not counted.
+    """
+    cutoff = now - dt.timedelta(seconds=window)
+    samples = sorted(
+        ((stamp, row.get("heater_on")) for row in rows
+         if (stamp := timestamp(row.get("timestamp_utc"))) and stamp <= now),
+        key=lambda item: item[0],
+    )
+    previous_stamp = None
+    previous_state = None
+    started = None
+    durations = []
+    for stamp, state in samples:
+        contiguous = (previous_stamp is not None
+                      and 0 < (stamp - previous_stamp).total_seconds()
+                      <= MAX_HEATER_SAMPLE_GAP_SECONDS)
+        if not contiguous or state not in ("0", "1"):
+            started = None
+        elif previous_state == "0" and state == "1":
+            started = stamp if stamp >= cutoff else None
+        elif previous_state == "1" and state == "0":
+            if started is not None:
+                durations.append((stamp - started).total_seconds())
+            started = None
+        previous_stamp = stamp
+        previous_state = state
+
+    return sum(durations) / len(durations) / 60 if durations else None
 
 
 def format_duration(seconds):
@@ -223,7 +259,10 @@ def report(now=None):
     recent_24h = [r for r in rows
                   if (stamp := timestamp(r.get("timestamp_utc")))
                   and 0 <= (now - stamp).total_seconds() <= WINDOW_24_HOURS]
-    recent = [r for r in recent_24h
+    recent_12h = [r for r in recent_24h
+                  if (stamp := timestamp(r.get("timestamp_utc")))
+                  and (now - stamp).total_seconds() <= WINDOW_12_HOURS]
+    recent = [r for r in recent_12h
               if (stamp := timestamp(r.get("timestamp_utc")))
               and (now - stamp).total_seconds() <= WINDOW]
 
@@ -310,9 +349,23 @@ def report(now=None):
 | Mean temperature | {display(average('temperature_c'), ' °C', 2)} |
 | Mean humidity | {display(average('humidity_percent'), '%', 2)} |
 | Heater ON (% of samples) | {display(duty('heater_on'), '%', 1)} |
+| Mean heater ON per heat-up cycle | {display(mean_heating_cycle_minutes(rows, now, WINDOW), ' min', 1)} |
 | Humidifier ON (% of samples) | {display(duty('humidifier_on'), '%', 1)} |
 | Fan ON (% of samples) | {display(duty('fan_on'), '%', 1)} |
 | Sensor-fault samples | {sum(r.get('sensor_fault') == '1' for r in recent)} |
+
+### Previous 12 hours ({len(recent_12h)} readings)
+
+| Measurement | Value |
+|---|---:|
+| Mean temperature | {display(average('temperature_c', recent_12h), ' °C', 2)} |
+| Mean humidity | {display(average('humidity_percent', recent_12h), '%', 2)} |
+| Heater ON time (HH:MM) | {format_duration(heater_on_seconds(rows, now, WINDOW_12_HOURS))} |
+| Heater ON (% of samples) | {display(duty('heater_on', recent_12h), '%', 1)} |
+| Mean heater ON per heat-up cycle | {display(mean_heating_cycle_minutes(rows, now, WINDOW_12_HOURS), ' min', 1)} |
+| Humidifier ON (% of samples) | {display(duty('humidifier_on', recent_12h), '%', 1)} |
+| Fan ON (% of samples) | {display(duty('fan_on', recent_12h), '%', 1)} |
+| Sensor-fault samples | {sum(r.get('sensor_fault') == '1' for r in recent_12h)} |
 
 ### Previous 24 hours ({len(recent_24h)} readings)
 
@@ -322,9 +375,12 @@ def report(now=None):
 | Mean humidity | {display(average('humidity_percent', recent_24h), '%', 2)} |
 | Heater ON time (HH:MM) | {format_duration(heater_on_seconds(rows, now))} |
 | Heater ON (% of samples) | {display(duty('heater_on', recent_24h), '%', 1)} |
+| Mean heater ON per heat-up cycle | {display(mean_heating_cycle_minutes(rows, now, WINDOW_24_HOURS), ' min', 1)} |
 | Humidifier ON (% of samples) | {display(duty('humidifier_on', recent_24h), '%', 1)} |
 | Fan ON (% of samples) | {display(duty('fan_on', recent_24h), '%', 1)} |
 | Sensor-fault samples | {sum(r.get('sensor_fault') == '1' for r in recent_24h)} |
+
+*Mean heater ON per heat-up cycle includes complete observed OFF → ON → OFF cycles only; unavailable if none completed within the window.*
 
 ### Recent controller safety events
 
